@@ -17,7 +17,6 @@ on:
 
 env:
   NDK_VERSION: '26.3.11579264'
-  CMAKE_VERSION: '3.22.1'
   BUILD_TYPE: Release
   ANDROID_API: '21'
   ABI: arm64-v8a
@@ -32,15 +31,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      # Android NDK via sdkmanager (fastest path on ubuntu-latest)
-      - name: Set up Android SDK + NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install NDK ${{ env.NDK_VERSION }}
-        run: sdkmanager "ndk;${{ env.NDK_VERSION }}"
+      - name: Install Android SDK & NDK
+        run: |
+          SDK_DIR="$HOME/android-sdk"
+          mkdir -p "$SDK_DIR/cmdline-tools"
+          curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o cmdline-tools.zip
+          unzip -q cmdline-tools.zip -d "$SDK_DIR/cmdline-tools"
+          mv "$SDK_DIR/cmdline-tools/cmdline-tools" "$SDK_DIR/cmdline-tools/latest"
+          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" \
+            "platform-tools" "platforms;android-${{ env.ANDROID_API }}" "ndk;${{ env.NDK_VERSION }}"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> $GITHUB_ENV
 
       - name: Install Ninja
-        run: sudo apt-get install -y ninja-build
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build
 
       - name: Configure cmake
         run: |
@@ -63,7 +66,6 @@ jobs:
           SO=".build/libcrystal_guideline.so"
           ls -lh "$SO"
           file "$SO"
-          # Confirm it's ARM64 ELF shared object
           file "$SO" | grep -q "ARM aarch64" \
             || (echo "ERROR: not an ARM64 shared lib" && exit 1)
 
@@ -90,7 +92,6 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq openjdk-17-jdk zipalign apksigner python3
 
-          # Install apktool latest
           wget -q https://bitbucket.org/iBotPeaches/apktool/downloads/apktool_2.9.3.jar \
                -O /usr/local/bin/apktool.jar
           wget -q https://raw.githubusercontent.com/iBotPeaches/Apktool/master/scripts/linux/apktool \
@@ -99,7 +100,7 @@ jobs:
 
       - name: Download base APK
         run: |
-          wget -q "${{ github.event.inputs.apk_url }}" -O base.apk
+          curl -fL "${{ github.event.inputs.apk_url }}" -o base.apk
           ls -lh base.apk
           file base.apk | grep -q "Zip archive" \
             || (echo "Download failed or not a valid APK" && exit 1)
