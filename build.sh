@@ -1,75 +1,159 @@
-#!/usr/bin/env bash
-# ═══════════════════════════════════════════════════════════════
-# build.sh — Compile libcrystal_guideline.so via Android NDK
-#
-# Requirements:
-#   - Android NDK (set NDK_PATH or export ANDROID_NDK_HOME)
-#   - cmake 3.22+
-#
-# Usage:
-#   export NDK_PATH=/path/to/ndk   (or relies on ANDROID_NDK_HOME)
-#   ./build.sh
-#
-# Output:  dist/libcrystal_guideline.so  (arm64-v8a)
-# Then:    ./patch.sh game.apk
-# ═══════════════════════════════════════════════════════════════
+name: Crystal Guideline — Android Build
 
-set -euo pipefail
+on:
+  push:
+    branches: [main, dev]
+    paths:
+      - 'jni/**'
+      - 'smali/**'
+      - 'patch.sh'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: 'Direct download URL of the base 8BP APK (optional, for full patch build)'
+        required: false
+        default: ''
 
-RED='\033[0;31m'; GRN='\033[0;32m'; BLU='\033[0;34m'; RST='\033[0m'
-ok()  { echo -e "${GRN}[✓]${RST} $*"; }
-die() { echo -e "${RED}[✗]${RST} $*" >&2; exit 1; }
-info(){ echo -e "${BLU}[i]${RST} $*"; }
+env:
+  NDK_VERSION: '26.3.11579264'
+  BUILD_TYPE: Release
+  ANDROID_API: '21'
+  ABI: arm64-v8a
 
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-BUILD_DIR="$SCRIPT_DIR/.build"
-SO_OUT="$SCRIPT_DIR/dist"
+jobs:
+  # ─── Job 1: Compile libcrystal_guideline.so ─────────────────
+  build-native:
+    name: Build Native (.so)
+    runs-on: ubuntu-latest
 
-# ─── NDK detection ────────────────────────────────────────────
-NDK="${NDK_PATH:-${ANDROID_NDK_HOME:-}}"
-if [[ -z "$NDK" ]]; then
-    # Common locations
-    for candidate in \
-        "$HOME/Library/Android/sdk/ndk-bundle" \
-        "$HOME/Android/Sdk/ndk-bundle" \
-        "$HOME/android-ndk"*
-    do
-        [[ -d "$candidate" ]] && NDK="$candidate" && break
-    done
-fi
-[[ -z "$NDK" ]] && die "NDK not found. Set NDK_PATH=/path/to/ndk-XX.X.XXXXXXX"
-ok "NDK: $NDK"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-TOOLCHAIN="$NDK/build/cmake/android.toolchain.cmake"
-[[ ! -f "$TOOLCHAIN" ]] && die "Toolchain not found at $TOOLCHAIN"
+      - name: Install Android SDK & NDK
+        run: |
+          SDK_DIR="$HOME/android-sdk"
+          mkdir -p "$SDK_DIR/cmdline-tools"
+          curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o cmdline-tools.zip
+          unzip -q cmdline-tools.zip -d "$SDK_DIR/cmdline-tools"
+          mv "$SDK_DIR/cmdline-tools/cmdline-tools" "$SDK_DIR/cmdline-tools/latest"
+          yes | "$SDK_DIR/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_DIR" \
+            "platform-tools" "platforms;android-${{ env.ANDROID_API }}" "ndk;${{ env.NDK_VERSION }}"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> $GITHUB_ENV
 
-# ─── cmake configure ─────────────────────────────────────────
-info "Configuring cmake (arm64-v8a, minSdk 21)…"
-mkdir -p "$BUILD_DIR" "$SO_OUT"
+      - name: Install Ninja
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build
 
-cmake \
-    -S "$SCRIPT_DIR/jni" \
-    -B "$BUILD_DIR" \
-    -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN" \
-    -DANDROID_ABI=arm64-v8a \
-    -DANDROID_PLATFORM=android-21 \
-    -DANDROID_STL=none \
-    -G Ninja \
-    2>&1 | tail -5
+      - name: Configure cmake
+        run: |
+          NDK_PATH="$ANDROID_SDK_ROOT/ndk/${{ env.NDK_VERSION }}"
+          cmake \
+            -S jni/ \
+            -B .build/ \
+            -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=${{ env.ABI }} \
+            -DANDROID_PLATFORM=android-${{ env.ANDROID_API }} \
+            "-DANDROID_STL=c++_static" \
+            -G Ninja
 
-ok "Configured"
+      - name: Build
+        run: cmake --build .build/ --config ${{ env.BUILD_TYPE }} -j$(nproc)
 
-# ─── build ───────────────────────────────────────────────────
-info "Building…"
-cmake --build "$BUILD_DIR" --config Release -j$(nproc 2>/dev/null || echo 4)
+      - name: Verify .so
+        run: |
+          SO=".build/libcrystal_guideline.so"
+          ls -lh "$SO"
+          file "$SO"
+          file "$SO" | grep -q "ARM aarch64" \
+            || (echo "ERROR: not an ARM64 shared lib" && exit 1)
 
-# ─── copy output ─────────────────────────────────────────────
-SO_BUILT=$(find "$BUILD_DIR" -name "libcrystal_guideline.so" | head -1)
-[[ -z "$SO_BUILT" ]] && die "Build succeeded but .so not found?"
+      - name: Upload .so artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libcrystal_guideline-arm64
+          path: .build/libcrystal_guideline.so
+          retention-days: 30
 
-cp "$SO_BUILT" "$SO_OUT/libcrystal_guideline.so"
-SIZE=$(du -sh "$SO_OUT/libcrystal_guideline.so" | cut -f1)
-ok "libcrystal_guideline.so → $SO_OUT/  ($SIZE)"
-echo ""
-echo -e "${GRN}Build done!${RST}  Now run:  ${BLU}./patch.sh game.apk${RST}"
+  # ─── Job 2: Full APK patch (only when apk_url provided) ─────
+  patch-apk:
+    name: Patch APK (optional)
+    runs-on: ubuntu-latest
+    needs: build-native
+    if: ${{ github.event.inputs.apk_url != '' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install apktool + dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openjdk-17-jdk zipalign apksigner python3
+
+          wget -q https://bitbucket.org/iBotPeaches/apktool/downloads/apktool_2.9.3.jar \
+               -O /usr/local/bin/apktool.jar
+          wget -q https://raw.githubusercontent.com/iBotPeaches/Apktool/master/scripts/linux/apktool \
+               -O /usr/local/bin/apktool
+          chmod +x /usr/local/bin/apktool
+
+      - name: Download base APK
+        run: |
+          curl -fL "${{ github.event.inputs.apk_url }}" -o base.apk
+          ls -lh base.apk
+          file base.apk | grep -q "Zip archive" \
+            || (echo "Download failed or not a valid APK" && exit 1)
+
+      - name: Download compiled .so
+        uses: actions/download-artifact@v4
+        with:
+          name: libcrystal_guideline-arm64
+          path: dist/
+
+      - name: Run patch.sh
+        run: |
+          chmod +x patch.sh
+          ./patch.sh base.apk
+
+      - name: Upload patched APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: crystal_guideline_patched
+          path: dist/crystal_patched_signed.apk
+          retention-days: 14
+
+  # ─── Job 3: Release (on version tag) ─────────────────────────
+  release:
+    name: Create Release
+    runs-on: ubuntu-latest
+    needs: build-native
+    if: startsWith(github.ref, 'refs/tags/v')
+
+    steps:
+      - name: Download .so
+        uses: actions/download-artifact@v4
+        with:
+          name: libcrystal_guideline-arm64
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: libcrystal_guideline.so
+          name: "Crystal Guideline ${{ github.ref_name }}"
+          body: |
+            ## Crystal Guideline ${{ github.ref_name }}
+            
+            ### Files
+            - `libcrystal_guideline.so` — ARM64 native library (inject via patch.sh)
+            
+            ### Usage
+            ```bash
+            # 1. Download this .so to dist/
+            # 2. Run patch.sh with your 8BP APK:
+            ./patch.sh 8ballpool.apk
+            ```
+            
+            ### Modes
+            - **Ghost Ball** — shows ghost ball + tangent predictor
+            - **Line Extender** — extends shot line with wall bounces (up to 3)
